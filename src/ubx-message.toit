@@ -874,16 +874,16 @@ class CfgPrt extends Message:
 
   // Todo: expose these on the constructor.
   // mode bitfield shortcut: 8 data bits, no parity, 1 stop (8N1).
-  // (charLen=3 -> bits 6..7 = 0b11; parity=0 -> bits 9..11 = 0; nStop=1 -> bit 12 = 0).
+  // (charLen=8 -> bits 6..7 = 0b11; no parity -> bits 9..11 = 0b100; 1 stop bit -> bits 12..13 = 0).
   // u-blox ref value: 0x000008D0.
-  static MODE-DATA-BITS-MASK_ := 0b00000000_01100000
-  static MODE-PARITY-MASK_    := 0b00000111_00000000
-  static MODE-STOP-BITS-MASK_ := 0b00011000_00000000
+  static MODE-DATA-BITS-MASK_ := 0b00000000_11000000
+  static MODE-PARITY-MASK_    := 0b00001110_00000000
+  static MODE-STOP-BITS-MASK_ := 0b00110000_00000000
 
   // Common Mode Presets.
   static MODE-8N1 ::= 0x000008D0
   static MODE-7E1 ::= 0x00000080
-  static MODE-8O2 :=  0x000000C0
+  static MODE-8O2 ::= 0x000022D0
 
   // Protocol mask bits (legacy).
   static PROTO-UBX   ::= 0b00000001
@@ -2240,19 +2240,19 @@ Payload (32 bytes):
   6..7 : rfGroupDelay  (I2, ns)
   8..11 : freqPeriod (U4)         // Hz if !isLength; period in us if isLength
   12..15: freqPeriodLock (U4)
-  16..19: pulseLenRatio (U4)      // duty × 1e-9 if isLength=0; length in ns if isLength=1
+  16..19: pulseLenRatio (U4)      // duty × 2^-32 if isLength=0; length in us if isLength=1
   20..23: pulseLenRatioLock (U4)
   24..27: userConfigDelay (I4, ns)
   28..31: flags (U4)
 Key flag bits (common):
   bit0: active (1=on)
-  bit1: lockGnssFreq
+  bit1: lockGnssFreq            // Synchronize to GNSS time when it is valid.
   bit2: lockedOtherSet
-  bit5: isFreq (else period)
-  bit6: isLength (else ratio)
-  bit10: alignToTow
-  bit11: polarity (1=active high)
-  bit14: timeGridUtc (vs. GNSS time)  [chip-specific]
+  bit3: isFreq (else period)
+  bit4: isLength (else ratio)
+  bit5: alignToTow              // Needs lockGnssFreq.
+  bit6: polarity (1=rising edge at top of second)
+  bit7..10: gridUtcGnss         // 0=UTC, 1=GPS, 2=GLONASS, 3=BeiDou, 4=Galileo
 */
 class CfgTp5 extends Message:
   static ID ::= 0x31
@@ -2278,18 +2278,18 @@ class CfgTp5 extends Message:
 
   // Flags helpers
   static FLAG-ACTIVE       ::= 0b00000001
-  static FLAG-IS-FREQ      ::= 0b00100000
-  static FLAG-IS-LENGTH    ::= 0b01000000
-  static FLAG-ALIGN-TOW    ::= 0b00000100_00000000
-  static FLAG-POLARITY-HI  ::= 0b00001000_00000000
-  static FLAG-UTC-GRID     ::= 0b01000000_00000000
+  static FLAG-LOCK-GNSS    ::= 0b00000010
+  static FLAG-IS-FREQ      ::= 0b00001000
+  static FLAG-IS-LENGTH    ::= 0b00010000
+  static FLAG-ALIGN-TOW    ::= 0b00100000
+  static FLAG-POLARITY-HI  ::= 0b01000000
+  /** The time grid is a 4-bit value. UTC is 0. */
+  static FLAG-UTC-GRID     ::= 0b00000000
+  static FLAG-GPS-GRID     ::= 0b10000000
 
   /** Constructs a message to retrieve the TP5 configuration for a given $tp-idx. */
   constructor.poll --tp-idx/int=TP-IDX-0:
-    new-payload := ByteArray 2
-    super.private_ Message.CFG ID new-payload
-    put-uint8_ 0 tp-idx
-    put-uint8_ 1 1  // Version.
+    super.private_ Message.CFG ID #[tp-idx]
 
   /** Constructs an instance with the payload $bytes from a retrieved message. */
   constructor.private_ bytes/ByteArray:
@@ -2319,22 +2319,23 @@ class CfgTp5 extends Message:
     put-int16_ 4 ant-cable-ns
     put-int16_ 6 rf-group-ns
 
-    // Frequency mode: set freqPeriod=freq, isFreq=1; pulseLenRatio = duty * 1e-9.
+    // Frequency mode: set freqPeriod=freq, isFreq=1; pulseLenRatio = duty * 2^-32.
     put-uint32_ 8 freq-hz
     put-uint32_ 12 freq-hz
 
-    duty-ratio-nano := duty-permille * 1_000_000  // permille -> nanos of 1e9.
-    put-uint32_ 16 duty-ratio-nano
-    put-uint32_ 20 duty-ratio-nano
+    // The field can't represent 100%, so use the highest value for it.
+    duty-ratio := min 0xFFFF_FFFF ((duty-permille << 32) / 1000)
+    put-uint32_ 16 duty-ratio
+    put-uint32_ 20 duty-ratio
     put-int32_ 24 0
 
     flags := 0
     if active: flags |= FLAG-ACTIVE
     flags |= FLAG-IS-FREQ // frequency mode
     // we used ratio (not length), so FLAG-IS-LENGTH stays 0
-    flags |= FLAG-ALIGN-TOW
+    flags |= FLAG-LOCK-GNSS | FLAG-ALIGN-TOW
     if polarity-high: flags |= FLAG-POLARITY-HI
-    if use-utc: flags |= FLAG-UTC-GRID
+    flags |= use-utc ? FLAG-UTC-GRID : FLAG-GPS-GRID
     put-uint32_ 28 flags
 
   /**
@@ -2356,8 +2357,13 @@ class CfgTp5 extends Message:
   freq -> int:
     return uint32_ 8
 
+  /**
+  The duty cycle in units of 1e-9.
+
+  Only valid if $FLAG-IS-LENGTH is not set in $flags.
+  */
   duty-nano -> int:
-    return uint32_ 16
+    return ((uint32_ 16) * 1_000_000_000 + 0x8000_0000) >> 32
 
 /**
 The UBX-CFG-NAV5 message.
@@ -2367,7 +2373,7 @@ Classic navigation engine settings (legacy but still widely used).
 /*
 Payload (36 bytes):
   0..1  mask (U2)             // which fields to apply
-  2     dynModel (U1)         // 0=portable, 2=stationary, 3=pede, 4=auto, 6=sea, 7=air1g, 8=air2g, 9=air4g
+  2     dynModel (U1)         // 0=portable, 2=stationary, 3=pede, 4=auto, 5=sea, 6=air1g, 7=air2g, 8=air4g, 9=wrist
   3     fixMode (U1)          // 1=2D only, 2=3D only, 3=auto 2D/3D
   4..7  fixedAlt (I4, cm)     // for 2D mode if used
   8..11 fixedAltVar (U4, cm^2)
@@ -2406,15 +2412,14 @@ class CfgNav5 extends Message:
 
   // Mask bits (subset).
   static DYN-MASK_      ::= 0b00000000_00000001
-  static FIXMODE-MASK_  ::= 0b00000000_00000010
-  static OUTLYING-MASK_ ::= 0b00000000_00000100
-  static ALT-MASK_      ::= 0b00000000_00001000
-  static DGPS-MASK_     ::= 0b00000000_00010000
-  static TDOP-MASK_     ::= 0b00000000_00100000
-  static PDOP-MASK_     ::= 0b00000000_01000000
-  static PACC-MASK_     ::= 0b00000000_10000000
-  static TACC-MASK_     ::= 0b00000001_00000000
-  static STATIC-MASK_   ::= 0b00000010_00000000
+  static MIN-ELEV-MASK_ ::= 0b00000000_00000010
+  static FIXMODE-MASK_  ::= 0b00000000_00000100
+  static DR-LIMIT-MASK_ ::= 0b00000000_00001000
+  static POSITION-MASK_ ::= 0b00000000_00010000
+  static TIME-MASK_     ::= 0b00000000_00100000
+  static STATIC-MASK_   ::= 0b00000000_01000000
+  static DGPS-MASK_     ::= 0b00000000_10000000
+  static CNO-MASK_      ::= 0b00000001_00000000
   static UTC-MASK_      ::= 0b00000100_00000000
 
   // Dynamic models (subset).
@@ -2422,10 +2427,11 @@ class CfgNav5 extends Message:
   static DYN-STATIONARY ::= 2
   static DYN-PEDESTRIAN ::= 3
   static DYN-AUTOMOTIVE ::= 4
-  static DYN-SEA        ::= 6
-  static DYN-AIR1G      ::= 7
-  static DYN-AIR2G      ::= 8
-  static DYN-AIR4G      ::= 9
+  static DYN-SEA        ::= 5
+  static DYN-AIR1G      ::= 6
+  static DYN-AIR2G      ::= 7
+  static DYN-AIR4G      ::= 8
+  static DYN-WRIST      ::= 9
 
   // Fix mode.
   static FIX-2D   ::= 1
@@ -2440,7 +2446,8 @@ class CfgNav5 extends Message:
     DYN-SEA: "SEA",
     DYN-AIR1G: "AIR1G",
     DYN-AIR2G: "AIR2G",
-    DYN-AIR4G: "AIR4G"
+    DYN-AIR4G: "AIR4G",
+    DYN-WRIST: "WRIST",
   }
 
   /** Constructs a message to retrieve the current NAV5 configuration. */
@@ -2464,7 +2471,20 @@ class CfgNav5 extends Message:
     put-uint8_ 3 fix
 
 
-  /** Full setter for advanced control (pass null to skip a field & mask). */
+  /**
+  Full setter for advanced control (pass null to skip a field & mask).
+
+  The receiver only has one mask bit for each of the following groups. If one
+    value of a group is given, then the receiver also applies the other one,
+    which is 0 if it is missing:
+  - $p-dop-x10 and $p-acc-m,
+  - $t-dop-x10 and $t-acc-m,
+  - $static-hold-thresh-cmps and $static-hold-max-dist-m,
+  - $cno-thresh-num-sv and $cno-thresh-dbHz.
+
+  The fixed altitude belongs to the $fix mode. If only the altitude is given,
+    then the mode is set to $FIX-AUTO.
+  */
   constructor.set-advanced
       --dyn/int?=null
       --fix/int?=null
@@ -2485,6 +2505,8 @@ class CfgNav5 extends Message:
     new-payload := ByteArray 36
     super.private_ Message.CFG ID new-payload
 
+    if not fix and (fixed-alt-cm or fixed-alt-var-cm2): fix = FIX-AUTO
+
     mask := 0
     if dyn:
       mask |= DYN-MASK_
@@ -2493,28 +2515,26 @@ class CfgNav5 extends Message:
       mask |= FIXMODE-MASK_
       put-uint8_ 3 fix
     if fixed-alt-cm:
-      mask |= ALT-MASK_
       put-int32_ 4 fixed-alt-cm
     if fixed-alt-var-cm2:
-      mask |= ALT-MASK_
       put-uint32_ 8 fixed-alt-var-cm2
     if min-elev-deg:
-      mask |= OUTLYING-MASK_
+      mask |= MIN-ELEV-MASK_
       put-int8_ 12 min-elev-deg
     if dr-limit-s:
-      mask |= OUTLYING-MASK_
+      mask |= DR-LIMIT-MASK_
       put-uint8_ 13 dr-limit-s
     if p-dop-x10:
-      mask |= PDOP-MASK_
+      mask |= POSITION-MASK_
       put-uint16_ 14 p-dop-x10
     if t-dop-x10:
-      mask |= TDOP-MASK_
+      mask |= TIME-MASK_
       put-uint16_ 16 t-dop-x10
     if p-acc-m:
-      mask |= PACC-MASK_
+      mask |= POSITION-MASK_
       put-uint16_ 18 p-acc-m
     if t-acc-m:
-      mask |= TACC-MASK_
+      mask |= TIME-MASK_
       put-uint16_ 20 t-acc-m
     if static-hold-thresh-cmps:
       mask |= STATIC-MASK_
@@ -2523,10 +2543,10 @@ class CfgNav5 extends Message:
       mask |= DGPS-MASK_
       put-uint8_ 23 dgnss-timeout-s
     if cno-thresh-num-sv:
-      mask |= OUTLYING-MASK_
+      mask |= CNO-MASK_
       put-uint8_ 24 cno-thresh-num-sv
     if cno-thresh-dbHz:
-      mask |= OUTLYING-MASK_
+      mask |= CNO-MASK_
       put-uint8_ 25 cno-thresh-dbHz
     if static-hold-max-dist-m:
       mask |= STATIC-MASK_
@@ -2541,7 +2561,8 @@ class CfgNav5 extends Message:
     return uint8_ 2
 
   dyn-model-text -> string:
-    return PACK-MODELS[dyn-model]
+    return PACK-MODELS.get dyn-model --if-absent=:
+      return "UNKNOWN"
 
   fix-mode -> int:
     return uint8_ 3
@@ -2900,7 +2921,7 @@ class CfgInf extends Message:
 
   Sets the type for all ports if $port is omitted.
   */
-  disable-all --port/int=PORT-ALL -> none: set-port-level LEVEL-NONE --port=port
+  disable-all --port/int=PORT-ALL -> none: set-port-level LEVEL-ALL --port=port --enable=false
 
   /** The name of this messages' protocol. */
   proto-string_ -> string:
